@@ -1,20 +1,21 @@
 /*
  * NK DeviceID Changer (iOS) — per-app identity spoofing.
- * Config (sandbox-readable): /var/jb/etc/nkidfv.plist
+ * Config (sandbox-readable, cached): /var/jb/etc/nkidfv.plist
  *   Enabled = <bool>
  *   Bundles = { "<bundle.id>" = {
  *       IDFV = "<uuid>"|"random";
  *       IDFA = "<uuid>"|"random";
- *       Wipe = <bool>;   // clear this app's Keychain on launch
+ *       Wipe = <bool>;
  *   } }
  * Hooks run only inside apps listed in the MobileSubstrate filter (per-app).
- * The config is cached (re-read at most every 2s) so hot identifier calls
- * don't hammer the filesystem.
  */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <Security/Security.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#import <substrate.h>
+#import <dlfcn.h>
 
 static NSString * const kConfigPath = @"/var/jb/etc/nkidfv.plist";
 
@@ -56,6 +57,7 @@ static NSUUID *NKUUIDField(NSString *k) {
     return [[NSUUID alloc] initWithUUIDString:v];
 }
 
+/* IDFV — ordinary logos hook (UIKit is always present) */
 %hook UIDevice
 - (NSUUID *)identifierForVendor {
     NSUUID *f = NKUUIDField(@"IDFV");
@@ -63,15 +65,24 @@ static NSUUID *NKUUIDField(NSString *k) {
 }
 %end
 
-%hook ASIdentifierManager
-- (NSUUID *)advertisingIdentifier {
+/* IDFA — manual hook so it installs reliably even though ASIdentifierManager
+   lives in the lazily-loaded AdSupport framework. */
+static NSUUID *(*orig_advertisingIdentifier)(id, SEL);
+static NSUUID *nk_advertisingIdentifier(id self, SEL _cmd) {
     NSUUID *f = NKUUIDField(@"IDFA");
-    return f ?: %orig;
+    if (f) return f;
+    return orig_advertisingIdentifier(self, _cmd);
 }
-%end
 
 %ctor {
     @autoreleasepool {
+        dlopen("/System/Library/Frameworks/AdSupport.framework/AdSupport", RTLD_LAZY);
+        Class asm_cls = objc_getClass("ASIdentifierManager");
+        if (asm_cls) {
+            MSHookMessageEx(asm_cls, @selector(advertisingIdentifier),
+                            (IMP)nk_advertisingIdentifier, (IMP *)&orig_advertisingIdentifier);
+        }
+
         NSDictionary *e = NKEntry();
         if (e && [e[@"Wipe"] boolValue]) {
             NSArray *classes = @[ (__bridge id)kSecClassGenericPassword,

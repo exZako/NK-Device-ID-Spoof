@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = NKDeviceIDChangerIOS
 NKDeviceIDChangerIOS_FILES = Tweak.xm
 NKDeviceIDChangerIOS_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-NKDeviceIDChangerIOS_FRAMEWORKS = Foundation UIKit AdSupport Security
+NKDeviceIDChangerIOS_FRAMEWORKS = Foundation UIKit Security
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
