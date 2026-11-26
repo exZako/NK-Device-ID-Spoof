@@ -89,20 +89,80 @@ static NSUUID *NKUUIDField(NSString *k) {
 - (NSUUID *)identifierForVendor { NSUUID *f = NKUUIDField(@"IDFV"); return f ?: %orig; }
 %end
 
-/* ---- IDFA (best-effort; ASIdentifierManager lives in lazily-loaded AdSupport) ---- */
+/* ---- NSUserDefaults — spoof device-id-looking keys (when entry sets SpoofDefaults) ---- */
+static BOOL NKKeyLooksLikeDeviceID(NSString *key) {
+    if (![key isKindOfClass:[NSString class]]) return NO;
+    NSString *k = [key lowercaseString];
+    NSArray *needles = @[ @"deviceid", @"device_id", @"udid", @"uuid", @"deviceuuid",
+                          @"device_uuid", @"deviceidentifier", @"installid", @"install_id",
+                          @"installationid", @"vendorid", @"idfv", @"idfa", @"fingerprint" ];
+    for (NSString *n in needles) if ([k containsString:n]) return YES;
+    return NO;
+}
+static NSString *NKDefaultsFake(void) {
+    NSString *u = NKStr(@"UDID"); if (u) return u;
+    NSUUID *v = NKUUIDField(@"IDFV"); if (v) return [v UUIDString];
+    return nil;
+}
+%hook NSUserDefaults
+- (id)objectForKey:(NSString *)key {
+    if ([NKEntry()[@"SpoofDefaults"] boolValue] && NKKeyLooksLikeDeviceID(key)) {
+        id o = %orig;
+        if ([o isKindOfClass:[NSString class]]) { NSString *f = NKDefaultsFake(); if (f) return f; }
+    }
+    return %orig;
+}
+- (NSString *)stringForKey:(NSString *)key {
+    if ([NKEntry()[@"SpoofDefaults"] boolValue] && NKKeyLooksLikeDeviceID(key)) {
+        NSString *f = NKDefaultsFake(); if (f) return f;
+    }
+    return %orig;
+}
+%end
+
+/* ---- Hooks on lazily-loaded framework classes (IDFA, DeviceCheck) ---- */
+static void nk_hook_method(Class c, SEL sel, IMP imp, IMP *orig) {
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, sel); if (!m) return;
+    if (orig) *orig = method_getImplementation(m);
+    method_setImplementation(m, imp);
+}
+
 static NSUUID *(*orig_advertisingIdentifier)(id, SEL);
 static NSUUID *nk_advertisingIdentifier(id self, SEL _cmd) {
     NSUUID *f = NKUUIDField(@"IDFA");
-    return f ? f : orig_advertisingIdentifier(self, _cmd);
+    return f ? f : (orig_advertisingIdentifier ? orig_advertisingIdentifier(self, _cmd) : nil);
 }
-static void nk_install_idfa_hook(void) {
-    if (orig_advertisingIdentifier) return;
-    Class c = objc_getClass("ASIdentifierManager"); if (!c) return;
-    Method m = class_getInstanceMethod(c, @selector(advertisingIdentifier)); if (!m) return;
-    orig_advertisingIdentifier = (NSUUID *(*)(id, SEL))method_getImplementation(m);
-    method_setImplementation(m, (IMP)nk_advertisingIdentifier);
+
+/* DeviceCheck / App Attest — block (client-side) when the entry sets BlockDC */
+static BOOL NKBlockDC(void) { return [NKEntry()[@"BlockDC"] boolValue]; }
+static BOOL (*orig_dc_isSupported)(id, SEL);
+static BOOL nk_dc_isSupported(id self, SEL _cmd) {
+    if (NKBlockDC()) return NO;
+    return orig_dc_isSupported ? orig_dc_isSupported(self, _cmd) : NO;
 }
-static void nk_image_added(const struct mach_header *mh, intptr_t slide) { nk_install_idfa_hook(); }
+static void (*orig_dc_genToken)(id, SEL, id);
+static void nk_dc_genToken(id self, SEL _cmd, id handler) {
+    if (NKBlockDC()) {
+        void (^h)(NSData *, NSError *) = handler;
+        if (h) h(nil, [NSError errorWithDomain:@"com.apple.devicecheck.error" code:-1 userInfo:nil]);
+        return;
+    }
+    if (orig_dc_genToken) orig_dc_genToken(self, _cmd, handler);
+}
+static BOOL (*orig_aa_isSupported)(id, SEL);
+static BOOL nk_aa_isSupported(id self, SEL _cmd) {
+    if (NKBlockDC()) return NO;
+    return orig_aa_isSupported ? orig_aa_isSupported(self, _cmd) : NO;
+}
+
+static void nk_install_objc_hooks(void) {
+    if (!orig_advertisingIdentifier) nk_hook_method(objc_getClass("ASIdentifierManager"), @selector(advertisingIdentifier), (IMP)nk_advertisingIdentifier, (IMP *)&orig_advertisingIdentifier);
+    if (!orig_dc_isSupported)        nk_hook_method(objc_getClass("DCDevice"), @selector(isSupported), (IMP)nk_dc_isSupported, (IMP *)&orig_dc_isSupported);
+    if (!orig_dc_genToken)           nk_hook_method(objc_getClass("DCDevice"), @selector(generateTokenWithCompletionHandler:), (IMP)nk_dc_genToken, (IMP *)&orig_dc_genToken);
+    if (!orig_aa_isSupported)        nk_hook_method(objc_getClass("DCAppAttestService"), @selector(isSupported), (IMP)nk_aa_isSupported, (IMP *)&orig_aa_isSupported);
+}
+static void nk_image_added(const struct mach_header *mh, intptr_t slide) { nk_install_objc_hooks(); }
 
 /* ---- Hardware identifiers via MobileGestalt ---- */
 static NSString *NKMGValueForKey(NSString *mgKey) {
@@ -186,26 +246,39 @@ static int nk_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
     return ret;
 }
 
+/* ---- Hide the tweak: mask jailbreak/tweak dylib names from image-list scans ---- */
+static const char *(*orig_dyld_get_image_name)(uint32_t);
+static const char *nk_dyld_get_image_name(uint32_t idx) {
+    const char *n = orig_dyld_get_image_name(idx);
+    if (n && (strstr(n, "NKDeviceIDChanger") || strstr(n, "TweakInject") ||
+              strstr(n, "MobileSubstrate") || strstr(n, "ellekit") ||
+              strstr(n, "/var/jb/") || strstr(n, "/Library/Caches/"))) {
+        return "/usr/lib/libSystem.B.dylib";   /* benign decoy */
+    }
+    return n;
+}
+
 %ctor {
     @autoreleasepool {
         if (NKIsExcluded()) return;   /* global filter injects everywhere; skip only SpringBoard */
 
-        /* IDFA */
+        /* IDFA + DeviceCheck (ObjC, installed when their frameworks load) */
         _dyld_register_func_for_add_image(&nk_image_added);
-        nk_install_idfa_hook();
+        nk_install_objc_hooks();
 
-        /* MobileGestalt — hook via fishhook (symbol rebinding, NO breakpoints).
-           ellekit's MSHookFunction uses a brk + mach exception handler, which
-           crashes apps that install their own exception handler (e.g. SentryCrash). */
-        orig_MGCopyAnswer   = (CFTypeRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
-        orig_sysctlbyname   = (int (*)(const char *, void *, size_t *, void *, size_t))dlsym(RTLD_DEFAULT, "sysctlbyname");
-        orig_IORegCreate    = (CFTypeRef (*)(nk_io_entry_t, CFStringRef, CFAllocatorRef, uint32_t))dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
-        orig_IORegSearch    = (CFTypeRef (*)(nk_io_entry_t, const char *, CFStringRef, CFAllocatorRef, uint32_t))dlsym(RTLD_DEFAULT, "IORegistryEntrySearchCFProperty");
-        struct rebinding rebs[4]; int n = 0;
-        if (orig_MGCopyAnswer) rebs[n++] = (struct rebinding){ "MGCopyAnswer", (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer };
-        if (orig_sysctlbyname) rebs[n++] = (struct rebinding){ "sysctlbyname", (void *)nk_sysctlbyname, (void **)&orig_sysctlbyname };
-        if (orig_IORegCreate)  rebs[n++] = (struct rebinding){ "IORegistryEntryCreateCFProperty", (void *)nk_IORegCreate, (void **)&orig_IORegCreate };
-        if (orig_IORegSearch)  rebs[n++] = (struct rebinding){ "IORegistryEntrySearchCFProperty", (void *)nk_IORegSearch, (void **)&orig_IORegSearch };
+        /* C functions via fishhook (symbol rebinding, NO breakpoints — avoids the
+           brk + mach-exception-handler path that crashes apps with SentryCrash). */
+        orig_MGCopyAnswer        = (CFTypeRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+        orig_sysctlbyname        = (int (*)(const char *, void *, size_t *, void *, size_t))dlsym(RTLD_DEFAULT, "sysctlbyname");
+        orig_IORegCreate         = (CFTypeRef (*)(nk_io_entry_t, CFStringRef, CFAllocatorRef, uint32_t))dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+        orig_IORegSearch         = (CFTypeRef (*)(nk_io_entry_t, const char *, CFStringRef, CFAllocatorRef, uint32_t))dlsym(RTLD_DEFAULT, "IORegistryEntrySearchCFProperty");
+        orig_dyld_get_image_name = (const char *(*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
+        struct rebinding rebs[5]; int n = 0;
+        if (orig_MGCopyAnswer)        rebs[n++] = (struct rebinding){ "MGCopyAnswer", (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer };
+        if (orig_sysctlbyname)        rebs[n++] = (struct rebinding){ "sysctlbyname", (void *)nk_sysctlbyname, (void **)&orig_sysctlbyname };
+        if (orig_IORegCreate)         rebs[n++] = (struct rebinding){ "IORegistryEntryCreateCFProperty", (void *)nk_IORegCreate, (void **)&orig_IORegCreate };
+        if (orig_IORegSearch)         rebs[n++] = (struct rebinding){ "IORegistryEntrySearchCFProperty", (void *)nk_IORegSearch, (void **)&orig_IORegSearch };
+        if (orig_dyld_get_image_name) rebs[n++] = (struct rebinding){ "_dyld_get_image_name", (void *)nk_dyld_get_image_name, (void **)&orig_dyld_get_image_name };
         if (n) rebind_symbols(rebs, n);
 
         /* Keychain wipe */
