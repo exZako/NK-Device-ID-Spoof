@@ -1,63 +1,69 @@
 /*
- * NK DeviceID Changer (iOS) — patched config loading.
- *
- * Original read its config from the CFPreferences domain
- * "com.nileshkale.deviceidchangerios". That does NOT work when the hook
- * runs inside a sandboxed App Store app: cfprefsd returns nothing for a
- * foreign preference domain, so the spoof never activated (verified with
- * Frida: PREF_Enabled=NIL). Sandboxed apps CAN, however, read files under
- * /var/jb. So config now lives in a plain plist there:
- *
- *   /var/jb/etc/nkidfv.plist
- *   {
- *     Enabled = <true/false>;
- *     Bundles = { "<bundle.id>" = { IDFV = "<uuid>" | "random"; }; };
- *   }
+ * NK DeviceID Changer (iOS) — per-app identity spoofing.
+ * Config (sandbox-readable): /var/jb/etc/nkidfv.plist
+ *   Enabled = <bool>
+ *   Bundles = { "<bundle.id>" = {
+ *       IDFV = "<uuid>"|"random";    // identifierForVendor
+ *       IDFA = "<uuid>"|"random";    // advertisingIdentifier
+ *       Wipe = <bool>;               // clear this app's Keychain on launch
+ *   } }
+ * Hooks run only inside apps listed in the MobileSubstrate filter, so the
+ * effect is scoped per-app (not system-wide).
  */
-
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <Security/Security.h>
 
 static NSString * const kConfigPath = @"/var/jb/etc/nkidfv.plist";
 
-static NSDictionary *NKLoadBundles(void) {
-    NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:kConfigPath];
-    if (![root isKindOfClass:[NSDictionary class]]) return nil;
-    if (![root[@"Enabled"] boolValue]) return nil;
-    NSDictionary *bundles = root[@"Bundles"];
-    if (![bundles isKindOfClass:[NSDictionary class]]) return nil;
-    return bundles;
+static NSDictionary *NKRoot(void) {
+    NSDictionary *r = [NSDictionary dictionaryWithContentsOfFile:kConfigPath];
+    if (![r isKindOfClass:[NSDictionary class]]) return nil;
+    if (![r[@"Enabled"] boolValue]) return nil;
+    return r;
 }
-
-static NSUUID *NKFakeIDFVForCurrentBundle(void) {
-    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-    if (bundleID.length == 0) return nil;
-
-    NSDictionary *bundles = NKLoadBundles();
-    if (!bundles) return nil;
-
-    NSDictionary *entry = bundles[bundleID];
-    if (![entry isKindOfClass:[NSDictionary class]]) return nil;
-
-    NSString *value = entry[@"IDFV"];
-    if (![value isKindOfClass:[NSString class]] || value.length == 0) return nil;
-
-    if ([value caseInsensitiveCompare:@"random"] == NSOrderedSame) {
-        return [NSUUID UUID];
-    }
-    return [[NSUUID alloc] initWithUUIDString:value]; // nil if malformed -> real value
+static NSString *NKBundle(void) { return [[NSBundle mainBundle] bundleIdentifier] ?: @""; }
+static NSDictionary *NKEntry(void) {
+    NSDictionary *r = NKRoot(); if (!r) return nil;
+    NSDictionary *b = r[@"Bundles"]; if (![b isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *e = b[NKBundle()]; return [e isKindOfClass:[NSDictionary class]] ? e : nil;
+}
+static NSUUID *NKUUIDField(NSString *k) {
+    NSString *v = NKEntry()[k];
+    if (![v isKindOfClass:[NSString class]] || v.length == 0) return nil;
+    if ([v caseInsensitiveCompare:@"random"] == NSOrderedSame) return [NSUUID UUID];
+    return [[NSUUID alloc] initWithUUIDString:v];
 }
 
 %hook UIDevice
-
 - (NSUUID *)identifierForVendor {
-    NSUUID *fake = NKFakeIDFVForCurrentBundle();
-    if (fake) {
-        NSUUID *real = %orig;
-        NSLog(@"[NKDeviceIDChangerIOS] identifierForVendor real=%@ spoofed=%@", real, fake);
-        return fake;
-    }
+    NSUUID *f = NKUUIDField(@"IDFV");
+    if (f) { NSLog(@"[NKDeviceIDChangerIOS] IDFV spoofed=%@", f); return f; }
     return %orig;
 }
-
 %end
+
+%hook ASIdentifierManager
+- (NSUUID *)advertisingIdentifier {
+    NSUUID *f = NKUUIDField(@"IDFA");
+    if (f) { NSLog(@"[NKDeviceIDChangerIOS] IDFA spoofed=%@", f); return f; }
+    return %orig;
+}
+%end
+
+%ctor {
+    @autoreleasepool {
+        NSDictionary *e = NKEntry();
+        if (e && [e[@"Wipe"] boolValue]) {
+            NSArray *classes = @[ (__bridge id)kSecClassGenericPassword,
+                                  (__bridge id)kSecClassInternetPassword,
+                                  (__bridge id)kSecClassCertificate,
+                                  (__bridge id)kSecClassKey,
+                                  (__bridge id)kSecClassIdentity ];
+            for (id c in classes) {
+                SecItemDelete((__bridge CFDictionaryRef)@{ (__bridge id)kSecClass: c });
+            }
+            NSLog(@"[NKDeviceIDChangerIOS] wiped keychain for %@", NKBundle());
+        }
+    }
+}
