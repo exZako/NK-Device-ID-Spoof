@@ -55,12 +55,16 @@ static NSDictionary *NKRoot(void) {
 }
 
 static NSString *NKBundle(void) { return [[NSBundle mainBundle] bundleIdentifier] ?: @""; }
-static BOOL NKIsApple(void) {
+static BOOL NKIsExcluded(void) {
     NSString *b = NKBundle();
-    return (b.length == 0 || [b hasPrefix:@"com.apple."]);   // never touch Apple/system apps
+    if (b.length == 0) return YES;
+    /* Only SpringBoard is always left alone — spoofing the system UI would break
+       the home screen and gains nothing. All other apps (incl. Apple) are allowed. */
+    if ([b isEqualToString:@"com.apple.springboard"]) return YES;
+    return NO;
 }
 static NSDictionary *NKEntry(void) {
-    if (NKIsApple()) return nil;
+    if (NKIsExcluded()) return nil;
     NSDictionary *r = NKRoot(); if (!r) return nil;
     NSDictionary *b = r[@"Bundles"];
     if ([b isKindOfClass:[NSDictionary class]]) {
@@ -184,7 +188,7 @@ static int nk_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
 
 %ctor {
     @autoreleasepool {
-        if (NKIsApple()) return;   /* global filter injects everywhere; never hook Apple/system apps */
+        if (NKIsExcluded()) return;   /* global filter injects everywhere; skip only SpringBoard */
 
         /* IDFA */
         _dyld_register_func_for_add_image(&nk_image_added);
@@ -193,10 +197,10 @@ static int nk_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
         /* MobileGestalt — hook via fishhook (symbol rebinding, NO breakpoints).
            ellekit's MSHookFunction uses a brk + mach exception handler, which
            crashes apps that install their own exception handler (e.g. SentryCrash). */
-        orig_MGCopyAnswer   = dlsym(RTLD_DEFAULT, "MGCopyAnswer");
-        orig_sysctlbyname   = dlsym(RTLD_DEFAULT, "sysctlbyname");
-        orig_IORegCreate    = dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
-        orig_IORegSearch    = dlsym(RTLD_DEFAULT, "IORegistryEntrySearchCFProperty");
+        orig_MGCopyAnswer   = (CFTypeRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+        orig_sysctlbyname   = (int (*)(const char *, void *, size_t *, void *, size_t))dlsym(RTLD_DEFAULT, "sysctlbyname");
+        orig_IORegCreate    = (CFTypeRef (*)(nk_io_entry_t, CFStringRef, CFAllocatorRef, uint32_t))dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+        orig_IORegSearch    = (CFTypeRef (*)(nk_io_entry_t, const char *, CFStringRef, CFAllocatorRef, uint32_t))dlsym(RTLD_DEFAULT, "IORegistryEntrySearchCFProperty");
         struct rebinding rebs[4]; int n = 0;
         if (orig_MGCopyAnswer) rebs[n++] = (struct rebinding){ "MGCopyAnswer", (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer };
         if (orig_sysctlbyname) rebs[n++] = (struct rebinding){ "sysctlbyname", (void *)nk_sysctlbyname, (void **)&orig_sysctlbyname };
