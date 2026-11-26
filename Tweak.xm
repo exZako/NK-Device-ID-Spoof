@@ -24,6 +24,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <string.h>
 #import "fishhook.h"
 
 static NSString * const kConfigPath = @"/var/jb/etc/nkidfv.plist";
@@ -54,10 +55,20 @@ static NSDictionary *NKRoot(void) {
 }
 
 static NSString *NKBundle(void) { return [[NSBundle mainBundle] bundleIdentifier] ?: @""; }
+static BOOL NKIsApple(void) {
+    NSString *b = NKBundle();
+    return (b.length == 0 || [b hasPrefix:@"com.apple."]);   // never touch Apple/system apps
+}
 static NSDictionary *NKEntry(void) {
+    if (NKIsApple()) return nil;
     NSDictionary *r = NKRoot(); if (!r) return nil;
-    NSDictionary *b = r[@"Bundles"]; if (![b isKindOfClass:[NSDictionary class]]) return nil;
-    NSDictionary *e = b[NKBundle()]; return [e isKindOfClass:[NSDictionary class]] ? e : nil;
+    NSDictionary *b = r[@"Bundles"];
+    if ([b isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *e = b[NKBundle()];
+        if ([e isKindOfClass:[NSDictionary class]]) return e;   // per-app override
+    }
+    NSDictionary *def = r[@"Default"];                           // device-wide identity
+    return [def isKindOfClass:[NSDictionary class]] ? def : nil;
 }
 static NSString *NKStr(NSString *k) {
     NSString *v = NKEntry()[k];
@@ -122,8 +133,59 @@ static CFTypeRef nk_MGCopyAnswer(CFStringRef property) {
     return orig_MGCopyAnswer(property);
 }
 
+/* ---- IOKit (serial / platform UUID) ---- */
+static NSString *NKIOKitValue(NSString *key) {
+    NSDictionary *e = NKEntry(); if (!e) return nil;
+    NSDictionary *d = e[@"IOKit"];
+    if ([d isKindOfClass:[NSDictionary class]]) {
+        NSString *v = d[key]; if ([v isKindOfClass:[NSString class]] && v.length) return v;
+    }
+    if ([key isEqualToString:@"IOPlatformSerialNumber"]) return NKStr(@"Serial");
+    if ([key isEqualToString:@"IOPlatformUUID"])         return NKStr(@"IOUUID");
+    return nil;
+}
+typedef unsigned int nk_io_entry_t;  /* mach_port_t */
+static CFTypeRef (*orig_IORegCreate)(nk_io_entry_t, CFStringRef, CFAllocatorRef, uint32_t);
+static CFTypeRef nk_IORegCreate(nk_io_entry_t e, CFStringRef key, CFAllocatorRef a, uint32_t o) {
+    if (key) { NSString *f = NKIOKitValue((__bridge NSString *)key); if (f) return (CFTypeRef)CFBridgingRetain([f copy]); }
+    return orig_IORegCreate(e, key, a, o);
+}
+static CFTypeRef (*orig_IORegSearch)(nk_io_entry_t, const char *, CFStringRef, CFAllocatorRef, uint32_t);
+static CFTypeRef nk_IORegSearch(nk_io_entry_t e, const char *plane, CFStringRef key, CFAllocatorRef a, uint32_t o) {
+    if (key) { NSString *f = NKIOKitValue((__bridge NSString *)key); if (f) return (CFTypeRef)CFBridgingRetain([f copy]); }
+    return orig_IORegSearch(e, plane, key, a, o);
+}
+
+/* ---- sysctl (hw.machine / hw.model) ---- */
+static NSString *NKSysctlValue(const char *name) {
+    NSDictionary *e = NKEntry(); if (!e) return nil;
+    NSDictionary *d = e[@"SYSCTL"];
+    if ([d isKindOfClass:[NSDictionary class]]) {
+        NSString *v = d[[NSString stringWithUTF8String:name]];
+        if ([v isKindOfClass:[NSString class]] && v.length) return v;
+    }
+    if (strcmp(name, "hw.machine") == 0) return NKStr(@"Model");
+    if (strcmp(name, "hw.model") == 0)   return NKStr(@"HwModel");
+    return nil;
+}
+static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
+static int nk_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int ret = orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    if (ret == 0 && name && oldp && oldlenp && strncmp(name, "hw.", 3) == 0) {
+        NSString *f = NKSysctlValue(name);
+        if (f) {
+            const char *s = [f UTF8String];
+            size_t need = strlen(s) + 1;
+            if (*oldlenp >= need) { memcpy(oldp, s, need); *oldlenp = need; }
+        }
+    }
+    return ret;
+}
+
 %ctor {
     @autoreleasepool {
+        if (NKIsApple()) return;   /* global filter injects everywhere; never hook Apple/system apps */
+
         /* IDFA */
         _dyld_register_func_for_add_image(&nk_image_added);
         nk_install_idfa_hook();
@@ -131,11 +193,16 @@ static CFTypeRef nk_MGCopyAnswer(CFStringRef property) {
         /* MobileGestalt — hook via fishhook (symbol rebinding, NO breakpoints).
            ellekit's MSHookFunction uses a brk + mach exception handler, which
            crashes apps that install their own exception handler (e.g. SentryCrash). */
-        orig_MGCopyAnswer = (CFTypeRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
-        if (orig_MGCopyAnswer) {
-            struct rebinding reb = { "MGCopyAnswer", (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer };
-            rebind_symbols(&reb, 1);
-        }
+        orig_MGCopyAnswer   = dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+        orig_sysctlbyname   = dlsym(RTLD_DEFAULT, "sysctlbyname");
+        orig_IORegCreate    = dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+        orig_IORegSearch    = dlsym(RTLD_DEFAULT, "IORegistryEntrySearchCFProperty");
+        struct rebinding rebs[4]; int n = 0;
+        if (orig_MGCopyAnswer) rebs[n++] = (struct rebinding){ "MGCopyAnswer", (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer };
+        if (orig_sysctlbyname) rebs[n++] = (struct rebinding){ "sysctlbyname", (void *)nk_sysctlbyname, (void **)&orig_sysctlbyname };
+        if (orig_IORegCreate)  rebs[n++] = (struct rebinding){ "IORegistryEntryCreateCFProperty", (void *)nk_IORegCreate, (void **)&orig_IORegCreate };
+        if (orig_IORegSearch)  rebs[n++] = (struct rebinding){ "IORegistryEntrySearchCFProperty", (void *)nk_IORegSearch, (void **)&orig_IORegSearch };
+        if (n) rebind_symbols(rebs, n);
 
         /* Keychain wipe */
         NSDictionary *e = NKEntry();
