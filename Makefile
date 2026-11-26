@@ -5,7 +5,7 @@ TARGET := iphone:clang:latest:15.0
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = NKDeviceIDChangerIOS
-NKDeviceIDChangerIOS_FILES = Tweak.xm
+NKDeviceIDChangerIOS_FILES = Tweak.xm fishhook.c
 NKDeviceIDChangerIOS_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
 NKDeviceIDChangerIOS_FRAMEWORKS = Foundation UIKit Security
 

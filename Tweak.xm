@@ -22,9 +22,9 @@
 #import <Security/Security.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
-#import <substrate.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import "fishhook.h"
 
 static NSString * const kConfigPath = @"/var/jb/etc/nkidfv.plist";
 
@@ -128,9 +128,14 @@ static CFTypeRef nk_MGCopyAnswer(CFStringRef property) {
         _dyld_register_func_for_add_image(&nk_image_added);
         nk_install_idfa_hook();
 
-        /* MobileGestalt (C function, libMobileGestalt is always loaded) */
-        void *mg = dlsym(RTLD_DEFAULT, "MGCopyAnswer");
-        if (mg) MSHookFunction(mg, (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer);
+        /* MobileGestalt — hook via fishhook (symbol rebinding, NO breakpoints).
+           ellekit's MSHookFunction uses a brk + mach exception handler, which
+           crashes apps that install their own exception handler (e.g. SentryCrash). */
+        orig_MGCopyAnswer = (CFTypeRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+        if (orig_MGCopyAnswer) {
+            struct rebinding reb = { "MGCopyAnswer", (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer };
+            rebind_symbols(&reb, 1);
+        }
 
         /* Keychain wipe */
         NSDictionary *e = NKEntry();
