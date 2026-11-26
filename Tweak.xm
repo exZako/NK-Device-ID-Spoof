@@ -16,6 +16,7 @@
 #import <objc/runtime.h>
 #import <substrate.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 
 static NSString * const kConfigPath = @"/var/jb/etc/nkidfv.plist";
 
@@ -73,15 +74,23 @@ static NSUUID *nk_advertisingIdentifier(id self, SEL _cmd) {
     if (f) return f;
     return orig_advertisingIdentifier(self, _cmd);
 }
+static void nk_install_idfa_hook(void) {
+    if (orig_advertisingIdentifier) return;             // already hooked
+    Class c = objc_getClass("ASIdentifierManager");     // present once AdSupport is loaded
+    if (c) {
+        MSHookMessageEx(c, @selector(advertisingIdentifier),
+                        (IMP)nk_advertisingIdentifier, (IMP *)&orig_advertisingIdentifier);
+    }
+}
+static void nk_image_added(const struct mach_header *mh, intptr_t slide) {
+    nk_install_idfa_hook();
+}
 
 %ctor {
     @autoreleasepool {
-        dlopen("/System/Library/Frameworks/AdSupport.framework/AdSupport", RTLD_LAZY);
-        Class asm_cls = objc_getClass("ASIdentifierManager");
-        if (asm_cls) {
-            MSHookMessageEx(asm_cls, @selector(advertisingIdentifier),
-                            (IMP)nk_advertisingIdentifier, (IMP *)&orig_advertisingIdentifier);
-        }
+        // Install the IDFA hook whenever AdSupport is (or becomes) loaded.
+        _dyld_register_func_for_add_image(&nk_image_added);
+        nk_install_idfa_hook();
 
         NSDictionary *e = NKEntry();
         if (e && [e[@"Wipe"] boolValue]) {
