@@ -77,10 +77,11 @@ static NSUUID *nk_advertisingIdentifier(id self, SEL _cmd) {
 static void nk_install_idfa_hook(void) {
     if (orig_advertisingIdentifier) return;             // already hooked
     Class c = objc_getClass("ASIdentifierManager");     // present once AdSupport is loaded
-    if (c) {
-        MSHookMessageEx(c, @selector(advertisingIdentifier),
-                        (IMP)nk_advertisingIdentifier, (IMP *)&orig_advertisingIdentifier);
-    }
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, @selector(advertisingIdentifier));
+    if (!m) return;
+    orig_advertisingIdentifier = (NSUUID *(*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, (IMP)nk_advertisingIdentifier);
 }
 static void nk_image_added(const struct mach_header *mh, intptr_t slide) {
     nk_install_idfa_hook();
