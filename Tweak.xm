@@ -3,9 +3,17 @@
  * Config (sandbox-readable, cached): /var/jb/etc/nkidfv.plist
  *   Enabled = <bool>
  *   Bundles = { "<bundle.id>" = {
- *       IDFV = "<uuid>"|"random";
- *       IDFA = "<uuid>"|"random";
- *       Wipe = <bool>;
+ *       IDFV   = "<uuid>"|"random";
+ *       IDFA   = "<uuid>"|"random";
+ *       Serial = "<serial>";        // MobileGestalt SerialNumber
+ *       IMEI   = "<15 digits>";     // + IMEI2
+ *       WifiMAC= "aa:bb:cc:dd:ee:ff";
+ *       BTMAC  = "aa:bb:cc:dd:ee:ff";
+ *       Model  = "iPhone9,3";       // ProductType (risky; opt-in)
+ *       UDID   = "<40 hex>";
+ *       DeviceName = "<name>";
+ *       MG     = { "<RawMGKey>" = "<value>" };  // advanced
+ *       Wipe   = <bool>;            // clear Keychain on launch
  *   } }
  * Hooks run only inside apps listed in the MobileSubstrate filter (per-app).
  */
@@ -51,48 +59,80 @@ static NSDictionary *NKEntry(void) {
     NSDictionary *b = r[@"Bundles"]; if (![b isKindOfClass:[NSDictionary class]]) return nil;
     NSDictionary *e = b[NKBundle()]; return [e isKindOfClass:[NSDictionary class]] ? e : nil;
 }
-static NSUUID *NKUUIDField(NSString *k) {
+static NSString *NKStr(NSString *k) {
     NSString *v = NKEntry()[k];
-    if (![v isKindOfClass:[NSString class]] || v.length == 0) return nil;
+    return ([v isKindOfClass:[NSString class]] && v.length) ? v : nil;
+}
+static NSUUID *NKUUIDField(NSString *k) {
+    NSString *v = NKStr(k); if (!v) return nil;
     if ([v caseInsensitiveCompare:@"random"] == NSOrderedSame) return [NSUUID UUID];
     return [[NSUUID alloc] initWithUUIDString:v];
 }
 
-/* IDFV — ordinary logos hook (UIKit is always present) */
+/* ---- IDFV ---- */
 %hook UIDevice
-- (NSUUID *)identifierForVendor {
-    NSUUID *f = NKUUIDField(@"IDFV");
-    return f ?: %orig;
-}
+- (NSUUID *)identifierForVendor { NSUUID *f = NKUUIDField(@"IDFV"); return f ?: %orig; }
 %end
 
-/* IDFA — manual hook so it installs reliably even though ASIdentifierManager
-   lives in the lazily-loaded AdSupport framework. */
+/* ---- IDFA (best-effort; ASIdentifierManager lives in lazily-loaded AdSupport) ---- */
 static NSUUID *(*orig_advertisingIdentifier)(id, SEL);
 static NSUUID *nk_advertisingIdentifier(id self, SEL _cmd) {
     NSUUID *f = NKUUIDField(@"IDFA");
-    if (f) return f;
-    return orig_advertisingIdentifier(self, _cmd);
+    return f ? f : orig_advertisingIdentifier(self, _cmd);
 }
 static void nk_install_idfa_hook(void) {
-    if (orig_advertisingIdentifier) return;             // already hooked
-    Class c = objc_getClass("ASIdentifierManager");     // present once AdSupport is loaded
-    if (!c) return;
-    Method m = class_getInstanceMethod(c, @selector(advertisingIdentifier));
-    if (!m) return;
+    if (orig_advertisingIdentifier) return;
+    Class c = objc_getClass("ASIdentifierManager"); if (!c) return;
+    Method m = class_getInstanceMethod(c, @selector(advertisingIdentifier)); if (!m) return;
     orig_advertisingIdentifier = (NSUUID *(*)(id, SEL))method_getImplementation(m);
     method_setImplementation(m, (IMP)nk_advertisingIdentifier);
 }
-static void nk_image_added(const struct mach_header *mh, intptr_t slide) {
-    nk_install_idfa_hook();
+static void nk_image_added(const struct mach_header *mh, intptr_t slide) { nk_install_idfa_hook(); }
+
+/* ---- Hardware identifiers via MobileGestalt ---- */
+static NSString *NKMGValueForKey(NSString *mgKey) {
+    NSDictionary *e = NKEntry(); if (!e) return nil;
+    NSDictionary *mg = e[@"MG"];
+    if ([mg isKindOfClass:[NSDictionary class]]) {
+        NSString *v = mg[mgKey];
+        if ([v isKindOfClass:[NSString class]] && v.length) return v;
+    }
+    static NSDictionary *alias = nil;
+    if (!alias) alias = @{ @"SerialNumber":@"Serial",
+                           @"InternationalMobileEquipmentIdentity":@"IMEI",
+                           @"InternationalMobileEquipmentIdentity2":@"IMEI2",
+                           @"MobileEquipmentIdentifier":@"MEID",
+                           @"WifiAddress":@"WifiMAC",
+                           @"EthernetMacAddress":@"WifiMAC",
+                           @"BluetoothAddress":@"BTMAC",
+                           @"ProductType":@"Model",
+                           @"UniqueDeviceID":@"UDID",
+                           @"DeviceName":@"DeviceName",
+                           @"UserAssignedDeviceName":@"DeviceName" };
+    NSString *field = alias[mgKey];
+    if (field) return NKStr(field);
+    return nil;
+}
+static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef);
+static CFTypeRef nk_MGCopyAnswer(CFStringRef property) {
+    if (property) {
+        NSString *fake = NKMGValueForKey((__bridge NSString *)property);
+        if (fake) return (CFTypeRef)CFBridgingRetain([fake copy]);
+    }
+    return orig_MGCopyAnswer(property);
 }
 
 %ctor {
     @autoreleasepool {
-        // Install the IDFA hook whenever AdSupport is (or becomes) loaded.
+        /* IDFA */
         _dyld_register_func_for_add_image(&nk_image_added);
         nk_install_idfa_hook();
 
+        /* MobileGestalt (C function, libMobileGestalt is always loaded) */
+        void *mg = dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+        if (mg) MSHookFunction(mg, (void *)nk_MGCopyAnswer, (void **)&orig_MGCopyAnswer);
+
+        /* Keychain wipe */
         NSDictionary *e = NKEntry();
         if (e && [e[@"Wipe"] boolValue]) {
             NSArray *classes = @[ (__bridge id)kSecClassGenericPassword,
